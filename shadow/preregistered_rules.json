@@ -1,0 +1,112 @@
+{
+  "version": "1.0.0",
+  "registered_at_utc": "2026-12-25T06:10:00Z",
+  "purpose": "Forward-only shadow order-book recording and settlement scoring for Exp 1 (Penny-No Harvester) and Exp 5 (Earnings-Call Mentions Short-Yes). Rules are frozen; any change requires a new version and a new rules_sha256.",
+  "units": {
+    "price": "integer units of 0.0001 USD; 10000 = $1.00; 100 = 1 cent",
+    "fee": "integer micro-dollars; 1000000 = $1.00",
+    "quantity": "decimal contract count as returned by the API"
+  },
+  "universe": {
+    "market_status": "active",
+    "exclude_sports": true,
+    "exclude_multivariate": true,
+    "multivariate_prefixes": [
+      "KXMVE"
+    ],
+    "weather_category": "Climate and Weather",
+    "mentions_category": "Mentions",
+    "earnings_call_series_prefixes": [
+      "KXEARNINGSMENTION",
+      "KXMENTIONEARN"
+    ],
+    "time_reference": "market close_time as listed by Kalshi at capture time",
+    "hours_measured_from": "capture timestamp"
+  },
+  "strategies": {
+    "exp1_penny_no_v1": {
+      "description": "Buy No on non-sports longshot Yes contracts priced 1c-10c that close within 6h-72h.",
+      "category": "any non-sports",
+      "close_hours_min": 6,
+      "close_hours_max": 72,
+      "yes_ask_min": 100,
+      "yes_ask_max": 1000,
+      "require_yes_ask": true,
+      "require_yes_bid": false,
+      "track_flag": "is_weather",
+      "execution_modes": [
+        "taker",
+        "maker"
+      ]
+    },
+    "exp5_mentions_short_v1": {
+      "description": "Buy No on Mentions markets with Yes mid between 20c and 80c that close within 1h-168h.",
+      "category": "Mentions",
+      "close_hours_min": 1,
+      "close_hours_max": 168,
+      "yes_mid_min": 2000,
+      "yes_mid_max": 8000,
+      "require_yes_ask": true,
+      "require_yes_bid": true,
+      "track_flag": "is_earnings_call",
+      "execution_modes": [
+        "taker",
+        "maker"
+      ]
+    }
+  },
+  "execution": {
+    "contracts_per_signal": 1,
+    "executable_no_ask": "10000 - best_yes_bid, using the best Yes bid in the live order book",
+    "no_ask_depth": "contract size resting at the best Yes bid",
+    "taker": {
+      "exp1_requires_best_yes_bid_at_least": 100,
+      "exp5_requires_best_yes_bid_present": true,
+      "entry_price": "executable_no_ask",
+      "fee": "taker fee for 1 contract at entry price using the series fee_type and fee_multiplier"
+    },
+    "maker": {
+      "passive_no_bid_price": "min(9900, 10000 - best_yes_ask + 100)",
+      "min_spread": 200,
+      "requires_best_yes_ask": true,
+      "fill_rule": "filled if any non-block trade strictly after the signal timestamp and strictly before the recorded close_time has taker_side yes and no_price_dollars <= passive_no_bid_price",
+      "fill_price": "passive_no_bid_price",
+      "fee": "maker fee for 1 contract at passive_no_bid_price using the series fee_type and fee_multiplier",
+      "unfilled_pnl": 0
+    }
+  },
+  "settlement": {
+    "settled_statuses": [
+      "determined",
+      "settled",
+      "finalized"
+    ],
+    "scored_results": [
+      "yes",
+      "no"
+    ],
+    "other_results": "recorded as void and excluded from PnL",
+    "buy_no_gross": "10000 - entry_price if result is no, else -entry_price",
+    "net": "gross minus fee"
+  },
+  "ledger": {
+    "path": "logs/shadow_ledger.jsonl",
+    "append_only": true,
+    "record_types": [
+      "signal",
+      "maker_check",
+      "maker_fill",
+      "settlement"
+    ],
+    "deduplication": "at most one signal per (strategy_id, ticker) for the lifetime of the ledger",
+    "rules_sha256": "SHA-256 of the exact bytes of shadow/preregistered_rules.json, recorded on every ledger entry",
+    "rules_hash_guard": "recorder refuses to append if existing ledger entries carry a different rules_sha256"
+  },
+  "capture": {
+    "max_orderbooks_per_capture": 60,
+    "orderbook_selection": "candidates not yet logged for their strategy; strategies alternate in rounds (exp5, exp1); within a strategy candidates are taken round-robin across categories ordered by (close_time, ticker)",
+    "listing_source": "GET /markets status=open mve_filter=exclude bounded by min_close_ts and max_close_ts covering 1h-168h, fetched in parallel close-time windows",
+    "max_settlement_lookups_per_run": 200,
+    "max_maker_trade_checks_per_run": 200
+  }
+}
