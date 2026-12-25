@@ -11,7 +11,7 @@ NICHE_DIR = ROOT / "experiments" / "niches"
 if str(NICHE_DIR) not in sys.path:
     sys.path.insert(0, str(NICHE_DIR))
 
-from niche_common import book_metrics, canonical_json, latest_niche_snapshot, load_json, niche_series_map
+from niche_common import DISCOVERY_REPORT, book_metrics, canonical_json, latest_niche_snapshot, load_json, niche_series_map
 from niche_liquidity import analyze_liquidity, liquidity_gate
 from public_feed_probe import analyze_feeds, implied_median, parse_aaa_state, parse_rt, parse_spice, parse_tsa
 from run_niches import build_report, rt_page_matches, rt_slug_candidates
@@ -122,6 +122,8 @@ class ParserTests(unittest.TestCase):
 
 class UniverseTests(unittest.TestCase):
     def test_niche_map_excludes_sports_and_multivariate(self) -> None:
+        if not DISCOVERY_REPORT.exists():
+            self.skipTest("no discovery report")
         mapping = niche_series_map()
         self.assertIn("KXRT", mapping)
         self.assertTrue(all(not s.startswith("KXMVE") for s in mapping))
