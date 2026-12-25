@@ -10,8 +10,7 @@ if str(SHADOW_DIR) not in sys.path:
     sys.path.insert(0, str(SHADOW_DIR))
 
 from core import (
-    EXP1,
-    EXP5,
+    KIND_PENNY_NO,
     LEDGER_PATH,
     MAKER_CHECK,
     MAKER_FILL,
@@ -23,6 +22,8 @@ from core import (
     parse_ts,
     read_ledger,
     rules_sha256,
+    strategy_kind,
+    strategy_order,
 )
 from math_ops import median
 from models import ONE_DOLLAR, parse_price
@@ -262,7 +263,25 @@ def group_report(states: list[dict[str, Any]]) -> dict[str, Any]:
     return report
 
 
-def build_report(records: list[dict[str, Any]], rules_hash: str) -> dict[str, Any]:
+def report_strategies(records: list[dict[str, Any]], rules: dict[str, Any] | None) -> list[tuple[str, str | None]]:
+    if rules is not None:
+        return [(s, strategy_kind(s, rules)) for s in strategy_order(rules)]
+    seen = sorted({str(r["strategy_id"]) for r in records if r.get("strategy_id")})
+    out: list[tuple[str, str | None]] = []
+    for s in seen:
+        if s.startswith("exp5"):
+            out.append((s, None))
+    for s in seen:
+        if not s.startswith("exp5"):
+            out.append((s, None))
+    return out
+
+
+def build_report(
+    records: list[dict[str, Any]],
+    rules_hash: str,
+    rules: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     states = fold_ledger(records)
     hashes = sorted({str(r.get("rules_sha256")) for r in records})
     report: dict[str, Any] = {
@@ -273,10 +292,11 @@ def build_report(records: list[dict[str, Any]], rules_hash: str) -> dict[str, An
         "rules_hash_matches_ledger": all(h == rules_hash for h in hashes),
         "strategies": {},
     }
-    for strategy_id in (EXP1, EXP5):
+    for strategy_id, kind in report_strategies(records, rules):
         members = [s for key, s in sorted(states.items()) if key[0] == strategy_id]
         item = group_report(members)
-        if strategy_id == EXP1:
+        penny = kind == KIND_PENNY_NO if kind is not None else not strategy_id.startswith("exp5")
+        if penny:
             item["weather"] = group_report([s for s in members if s["signal"].get("is_weather")])
             item["non_weather"] = group_report([s for s in members if not s["signal"].get("is_weather")])
         else:
@@ -297,9 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rules", default=str(RULES_PATH))
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    load_rules(Path(args.rules))
+    rules = load_rules(Path(args.rules))
     records = read_ledger(Path(args.ledger))
-    report = build_report(records, rules_sha256(Path(args.rules)))
+    report = build_report(records, rules_sha256(Path(args.rules)), rules)
     if args.json:
         print(json.dumps(report, sort_keys=True, indent=2))
     else:

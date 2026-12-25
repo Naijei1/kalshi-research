@@ -20,6 +20,8 @@ from core import (
     book_quote,
     build_signal,
     candidate_from_market,
+    close_hours_bounds,
+    is_mentions,
     is_earnings_call,
     is_excluded,
     is_weather,
@@ -31,6 +33,8 @@ from core import (
     read_ledger,
     rules_sha256,
     select_books,
+    strategy_kind,
+    strategy_order,
 )
 from math_ops import maker_fee_micro, taker_fee_micro
 from models import OrderBook
@@ -444,6 +448,284 @@ class ReplayTests(unittest.TestCase):
             ledger.write_text(json.dumps({"record_type": "signal", "strategy_id": EXP1, "ticker": "Z", "rules_sha256": "0" * 64}) + "\n", encoding="utf-8")
             with self.assertRaises(SystemExit):
                 recorder.run_capture(RULES_PATH, ledger, snap, None)
+
+
+RULES_V11_PATH = ROOT / "shadow" / "preregistered_rules_v1_1.json"
+RULES_V11 = load_rules(RULES_V11_PATH)
+HASH_V11 = rules_sha256(RULES_V11_PATH)
+EXP1_V11 = "exp1_penny_no_v1_1"
+EXP5_V11 = "exp5_mentions_short_v1_1"
+FAR = "2027-01-19T15:00:00Z"
+
+
+def trade_v11(ts, no_price):
+    return trade(ts, no_price)
+
+
+class RulesV11Tests(unittest.TestCase):
+    def test_v11_file_and_v10_untouched(self):
+        self.assertEqual(RULES_V11["version"], "1.1.0")
+        self.assertEqual(HASH_V11, hashlib.sha256(RULES_V11_PATH.read_bytes()).hexdigest())
+        self.assertEqual(HASH, "866e063d70e591ace1fae6557eebf636f157adcfa69ad41deea6c1e83ad5617b")
+        self.assertNotEqual(HASH_V11, HASH)
+        self.assertEqual(set(RULES_V11["strategies"]), {EXP1_V11, EXP5_V11})
+
+    def test_v11_exp1_identical_to_v10(self):
+        a = dict(RULES["strategies"][EXP1])
+        b = dict(RULES_V11["strategies"][EXP1_V11])
+        for key in ("kind", "selection_group", "description"):
+            b.pop(key, None)
+        a.pop("description", None)
+        self.assertEqual(a, b)
+        self.assertEqual(RULES["execution"], RULES_V11["execution"])
+        self.assertEqual(RULES["settlement"], RULES_V11["settlement"])
+
+    def test_v11_exp5_bounds(self):
+        e5 = RULES_V11["strategies"][EXP5_V11]
+        self.assertEqual(e5["min_hours_to_close"], 1)
+        self.assertIsNone(e5["max_hours_to_close"])
+        self.assertEqual((e5["yes_mid_min"], e5["yes_mid_max"]), (2000, 8000))
+        self.assertEqual(close_hours_bounds(e5), (1.0, None))
+        self.assertEqual(close_hours_bounds(RULES["strategies"][EXP5]), (1.0, 168.0))
+
+    def test_strategy_kinds_and_order(self):
+        self.assertEqual(strategy_kind(EXP1, RULES), "penny_no")
+        self.assertEqual(strategy_kind(EXP5, RULES), "mentions_short")
+        self.assertEqual(strategy_kind(EXP1_V11, RULES_V11), "penny_no")
+        self.assertEqual(strategy_kind(EXP5_V11, RULES_V11), "mentions_short")
+        self.assertEqual(strategy_order(RULES), (EXP5, EXP1))
+        self.assertEqual(strategy_order(RULES_V11), (EXP5_V11, EXP1_V11))
+
+
+class MentionsV11FilterTests(unittest.TestCase):
+    def test_far_dated_mentions_match_only_under_v11(self):
+        far = candidate("KXMENTIONEARNAIR-27JAN05-DELT", "KXMENTIONEARNAIR-27JAN05", FAR, 4400, 5100)
+        self.assertFalse(listing_matches(EXP5, far, NOW_TS, RULES))
+        self.assertTrue(listing_matches(EXP5_V11, far, NOW_TS, RULES_V11))
+        q = quote("X", [(4400, "20.00")], [(4900, "8.00")])
+        self.assertFalse(book_matches(EXP5, far, q, NOW_TS, RULES))
+        self.assertTrue(book_matches(EXP5_V11, far, q, NOW_TS, RULES_V11))
+
+    def test_min_hours_still_enforced(self):
+        soon = candidate("KXSECPRESSMENTION-A-AI", "KXSECPRESSMENTION-A", "2026-12-25T06:30:00Z", 4000, 4500)
+        self.assertFalse(listing_matches(EXP5_V11, soon, NOW_TS, RULES_V11))
+        edge = candidate("KXSECPRESSMENTION-A-AI", "KXSECPRESSMENTION-A", "2026-12-25T07:00:00Z", 4000, 4500)
+        self.assertTrue(listing_matches(EXP5_V11, edge, NOW_TS, RULES_V11))
+
+    def test_requires_two_sided_quote_and_mid_range(self):
+        no_bid = candidate("KXEARNINGSMENTIONNFLX-A-B", "KXEARNINGSMENTIONNFLX-A", FAR, 0, 3600)
+        self.assertFalse(listing_matches(EXP5_V11, no_bid, NOW_TS, RULES_V11))
+        no_ask = candidate("KXEARNINGSMENTIONNFLX-A-C", "KXEARNINGSMENTIONNFLX-A", FAR, 3600, 0)
+        self.assertFalse(listing_matches(EXP5_V11, no_ask, NOW_TS, RULES_V11))
+        high_mid = candidate("KXEARNINGSMENTIONNFLX-A-D", "KXEARNINGSMENTIONNFLX-A", FAR, 8000, 8200)
+        self.assertFalse(listing_matches(EXP5_V11, high_mid, NOW_TS, RULES_V11))
+        low_edge = candidate("KXEARNINGSMENTIONNFLX-A-E", "KXEARNINGSMENTIONNFLX-A", FAR, 1800, 2200)
+        self.assertTrue(listing_matches(EXP5_V11, low_edge, NOW_TS, RULES_V11))
+        high_edge = candidate("KXEARNINGSMENTIONNFLX-A-F", "KXEARNINGSMENTIONNFLX-A", FAR, 7900, 8100)
+        self.assertTrue(listing_matches(EXP5_V11, high_edge, NOW_TS, RULES_V11))
+        c = candidate("KXEARNINGSMENTIONNFLX-A-G", "KXEARNINGSMENTIONNFLX-A", FAR, 4000, 4500)
+        self.assertFalse(book_matches(EXP5_V11, c, quote("X", [], [(5500, "8.00")]), NOW_TS, RULES_V11))
+        self.assertTrue(book_matches(EXP5_V11, c, quote("X", [(4000, "20.00")], [(5500, "8.00")]), NOW_TS, RULES_V11))
+
+    def test_mentions_membership_and_exclusions(self):
+        not_mentions = candidate("KXBTC-A-T1", "KXBTC-A", FAR, 3000, 3600)
+        self.assertFalse(listing_matches(EXP5_V11, not_mentions, NOW_TS, RULES_V11))
+        sports = candidate("KXNFLGAME-A-X", "KXNFLGAME-A", FAR, 3000, 3600)
+        self.assertFalse(listing_matches(EXP5_V11, sports, NOW_TS, RULES_V11))
+        mve = candidate("KXMVE-MENTION-A", "KXMVE-MENTION", FAR, 3000, 3600)
+        self.assertFalse(listing_matches(EXP5_V11, mve, NOW_TS, RULES_V11))
+        inactive = candidate("KXSECPRESSMENTION-A-AI", "KXSECPRESSMENTION-A", FAR, 3000, 3600, status="closed")
+        self.assertFalse(listing_matches(EXP5_V11, inactive, NOW_TS, RULES_V11))
+        unknown_series = candidate_from_market(market("KXNEWMENTIONSHOW-A-AI", "KXNEWMENTIONSHOW-A", FAR, 3000, 3600), INDEX)
+        self.assertEqual(unknown_series.category, "Unknown")
+        self.assertTrue(is_mentions(unknown_series, RULES_V11))
+        self.assertTrue(listing_matches(EXP5_V11, unknown_series, NOW_TS, RULES_V11))
+        other = candidate("KXSECPRESSMENTION-A-AI", "KXSECPRESSMENTION-A", FAR, 3000, 3600)
+        self.assertTrue(is_mentions(other, RULES_V11))
+
+    def test_exp1_v11_matches_v10_behavior(self):
+        for close in ("2026-12-25T10:00:00Z", "2026-12-26T06:00:00Z", "2026-12-28T12:00:00Z", FAR):
+            for ask in (50, 100, 500, 1000, 1100):
+                c = candidate("KXBTC-A-T1", "KXBTC-A", close, 0, ask)
+                self.assertEqual(listing_matches(EXP1, c, NOW_TS, RULES), listing_matches(EXP1_V11, c, NOW_TS, RULES_V11))
+
+    def test_v11_signal_fields(self):
+        c = candidate("KXMENTIONEARNAIR-27JAN05-DELT", "KXMENTIONEARNAIR-27JAN05", FAR, 4400, 5100)
+        s = build_signal(EXP5_V11, c, quote("X", [(4400, "20.00")], [(4900, "8.00")]), NOW, RULES_V11, HASH_V11, "test")
+        self.assertEqual(s["strategy_id"], EXP5_V11)
+        self.assertEqual(s["rules_version"], "1.1.0")
+        self.assertEqual(s["executable_no_ask"], 5600)
+        self.assertTrue(s["taker_eligible"])
+        self.assertTrue(s["is_earnings_call"])
+        e = candidate("KXBTC-A-T1", "KXBTC-A", "2026-12-26T06:00:00Z", 50, 300)
+        p = build_signal(EXP1_V11, e, quote("X", [(50, "3.00")], [(9700, "10.00")]), NOW, RULES_V11, HASH_V11, "test")
+        self.assertFalse(p["taker_eligible"])
+
+
+class WindowV11Tests(unittest.TestCase):
+    def test_v10_windows_unchanged(self):
+        windows = recorder.close_windows(NOW_TS, RULES)
+        low = int(NOW_TS + 3600) - 1
+        high = int(NOW_TS + 168 * 3600) + 1
+        self.assertEqual(len(windows), recorder.LISTING_WINDOWS)
+        self.assertEqual(windows[0][0], low)
+        self.assertEqual(windows[-1][1], high)
+        self.assertTrue(all(w[1] is not None for w in windows))
+
+    def test_v11_windows_have_no_upper_bound(self):
+        windows = recorder.close_windows(NOW_TS, RULES_V11)
+        self.assertEqual(len(windows), recorder.UNBOUNDED_WINDOWS + 1)
+        self.assertIsNone(windows[-1][1])
+        self.assertEqual(windows[0][0], int(NOW_TS + 3600) - 1)
+        for a, b in zip(windows, windows[1:]):
+            self.assertEqual(a[1] + 1, b[0])
+        self.assertGreaterEqual(windows[-2][1], NOW_TS + 4782 * 3600)
+
+
+class SelectionV11Tests(unittest.TestCase):
+    def test_mentions_round_robin_earnings_vs_other(self):
+        earn = [candidate(f"KXEARNINGSMENTIONNFLX-A-{i}", "KXEARNINGSMENTIONNFLX-A", FAR, 3000, 3500) for i in range(3)]
+        earn += [candidate("KXMENTIONEARNAIR-27JAN05-DELT", "KXMENTIONEARNAIR-27JAN05", "2027-01-05T15:00:00Z", 3000, 3500)]
+        other = [candidate(f"KXSECPRESSMENTION-A-{i}", "KXSECPRESSMENTION-A", FAR, 3000, 3500) for i in range(3)]
+        order = strategy_order(RULES_V11)
+        chosen = select_books({EXP5_V11: earn + other}, set(), 4, order, RULES_V11)
+        self.assertEqual(chosen, ["KXMENTIONEARNAIR-27JAN05-DELT", "KXSECPRESSMENTION-A-0", "KXEARNINGSMENTIONNFLX-A-0", "KXSECPRESSMENTION-A-1"])
+        self.assertEqual(select_books({EXP5_V11: earn + other}, set(), 4, order, RULES_V11), chosen)
+
+    def test_strategies_alternate_under_v11(self):
+        e5 = [candidate(f"KXSECPRESSMENTION-A-{i}", "KXSECPRESSMENTION-A", FAR, 3000, 3500) for i in range(3)]
+        e1 = [candidate(f"KXBTC-A-{i}", "KXBTC-A", "2026-12-26T06:00:00Z", 0, 500) for i in range(3)]
+        chosen = select_books({EXP5_V11: e5, EXP1_V11: e1}, set(), 4, strategy_order(RULES_V11), RULES_V11)
+        self.assertEqual(chosen, ["KXSECPRESSMENTION-A-0", "KXBTC-A-0", "KXSECPRESSMENTION-A-1", "KXBTC-A-1"])
+
+
+class ReplayV11Tests(unittest.TestCase):
+    def snapshot(self, path):
+        payload = {
+            "fetched_at_utc": NOW,
+            "series": SERIES,
+            "events": [
+                {
+                    "event_ticker": "KXBTC-A",
+                    "series_ticker": "KXBTC",
+                    "category": "Crypto",
+                    "markets": [market("KXBTC-A-T1", "KXBTC-A", "2026-12-26T06:00:00Z", 200, 700)],
+                },
+                {
+                    "event_ticker": "KXHIGHNY-A",
+                    "series_ticker": "KXHIGHNY",
+                    "category": "Climate and Weather",
+                    "markets": [market("KXHIGHNY-A-T1", "KXHIGHNY-A", "2026-12-26T06:00:00Z", 0, 300)],
+                },
+                {
+                    "event_ticker": "KXMENTIONEARNAIR-27JAN05",
+                    "series_ticker": "KXMENTIONEARNAIR",
+                    "category": "Mentions",
+                    "markets": [
+                        market("KXMENTIONEARNAIR-27JAN05-DELT", "KXMENTIONEARNAIR-27JAN05", FAR, 4400, 5100),
+                        market("KXMENTIONEARNAIR-27JAN05-MRO", "KXMENTIONEARNAIR-27JAN05", FAR, 9200, 9600),
+                    ],
+                },
+                {
+                    "event_ticker": "KXSECPRESSMENTION-27FEB01",
+                    "series_ticker": "KXSECPRESSMENTION",
+                    "category": "Mentions",
+                    "markets": [market("KXSECPRESSMENTION-27FEB01-OIL", "KXSECPRESSMENTION-27FEB01", "2027-02-01T15:00:00Z", 6100, 6600)],
+                },
+                {
+                    "event_ticker": "KXNFLGAME-A",
+                    "series_ticker": "KXNFLGAME",
+                    "category": "Sports",
+                    "markets": [market("KXNFLGAME-A-X", "KXNFLGAME-A", "2026-12-26T06:00:00Z", 200, 500)],
+                },
+            ],
+            "orderbooks": {
+                "KXBTC-A-T1": book([(200, "40.00")], [(9300, "10.00")]),
+                "KXHIGHNY-A-T1": book([], [(9700, "10.00")]),
+                "KXMENTIONEARNAIR-27JAN05-DELT": book([(4400, "20.00")], [(4900, "8.00")]),
+                "KXMENTIONEARNAIR-27JAN05-MRO": book([(9200, "5.00")], [(400, "5.00")]),
+                "KXSECPRESSMENTION-27FEB01-OIL": book([(6100, "30.00")], [(3400, "12.00")]),
+                "KXNFLGAME-A-X": book([(200, "5.00")], [(9500, "5.00")]),
+            },
+            "trades": {
+                "KXMENTIONEARNAIR-27JAN05-DELT": [trade_v11("2026-12-25T07:00:00Z", 5000)],
+            },
+            "market_details": {},
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_v10_replay_ignores_far_mentions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            ledger = Path(tmp) / "ledger.jsonl"
+            self.snapshot(snap)
+            summary = recorder.run_capture(RULES_PATH, ledger, snap, None)
+            self.assertEqual(summary["new_signals"], {EXP1: 2, EXP5: 0})
+
+    def test_v11_replay_captures_mentions_and_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            a = Path(tmp) / "a.jsonl"
+            b = Path(tmp) / "b.jsonl"
+            self.snapshot(snap)
+            first = recorder.run_capture(RULES_V11_PATH, a, snap, None)
+            recorder.run_capture(RULES_V11_PATH, b, snap, None)
+            self.assertEqual(a.read_bytes(), b.read_bytes())
+            self.assertEqual(first["new_signals"], {EXP5_V11: 2, EXP1_V11: 2})
+            self.assertEqual(first["rules_sha256"], HASH_V11)
+            records = read_ledger(a)
+            self.assertTrue(all(r["rules_sha256"] == HASH_V11 for r in records))
+            mentions = sorted(r["ticker"] for r in records if r["strategy_id"] == EXP5_V11)
+            self.assertEqual(mentions, ["KXMENTIONEARNAIR-27JAN05-DELT", "KXSECPRESSMENTION-27FEB01-OIL"])
+            self.assertFalse(any(r["ticker"].startswith(("KXNFLGAME", "KXMVE")) for r in records))
+            second = recorder.run_capture(RULES_V11_PATH, a, snap, None, now_iso="2026-12-25T08:00:00Z")
+            self.assertEqual(second["new_signals"], {EXP5_V11: 0, EXP1_V11: 0})
+            fills = [r for r in read_ledger(a) if r["record_type"] == "maker_fill"]
+            self.assertEqual([(f["strategy_id"], f["ticker"]) for f in fills], [(EXP5_V11, "KXMENTIONEARNAIR-27JAN05-DELT")])
+
+    def test_v11_settlement_scoring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            ledger = Path(tmp) / "ledger.jsonl"
+            self.snapshot(snap)
+            recorder.run_capture(RULES_V11_PATH, ledger, snap, None)
+            payload = json.loads(snap.read_text(encoding="utf-8"))
+            payload["market_details"] = {
+                "KXMENTIONEARNAIR-27JAN05-DELT": {"status": "finalized", "result": "no", "close_time": "2026-12-30T15:00:00Z"},
+                "KXSECPRESSMENTION-27FEB01-OIL": {"status": "settled", "result": "yes", "close_time": "2026-12-30T15:00:00Z"},
+            }
+            snap.write_text(json.dumps(payload), encoding="utf-8")
+            summary = recorder.run_capture(RULES_V11_PATH, ledger, snap, None, now_iso="2026-12-31T00:00:00Z")
+            self.assertEqual(summary["updates"]["settlements"], 2)
+            report = build_report(read_ledger(ledger), HASH_V11, RULES_V11)
+            e5 = report["strategies"][EXP5_V11]
+            self.assertEqual(e5["settled"], 2)
+            self.assertEqual(e5["earnings_call"]["settled"], 1)
+            self.assertEqual(e5["other_mentions"]["settled"], 1)
+            self.assertEqual(e5["earnings_call"]["taker"]["wins"], 1)
+            self.assertEqual(e5["other_mentions"]["taker"]["wins"], 0)
+            self.assertEqual(e5["earnings_call"]["maker"]["filled"], 1)
+            self.assertIn("weather", report["strategies"][EXP1_V11])
+            self.assertTrue(report["rules_hash_matches_ledger"])
+
+    def test_ledger_hash_guard_across_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            ledger = Path(tmp) / "ledger.jsonl"
+            self.snapshot(snap)
+            recorder.run_capture(RULES_PATH, ledger, snap, None)
+            before = ledger.read_bytes()
+            with self.assertRaises(SystemExit):
+                recorder.run_capture(RULES_V11_PATH, ledger, snap, None)
+            self.assertEqual(ledger.read_bytes(), before)
+            other = Path(tmp) / "v11.jsonl"
+            recorder.run_capture(RULES_V11_PATH, other, snap, None)
+            before_v11 = other.read_bytes()
+            with self.assertRaises(SystemExit):
+                recorder.run_capture(RULES_PATH, other, snap, None)
+            self.assertEqual(other.read_bytes(), before_v11)
+            report = build_report(read_ledger(other), HASH, RULES)
+            self.assertFalse(report["rules_hash_matches_ledger"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,10 @@ LEDGER_PATH = ROOT / "logs" / "shadow_ledger.jsonl"
 EXP1 = "exp1_penny_no_v1"
 EXP5 = "exp5_mentions_short_v1"
 STRATEGY_ORDER = (EXP5, EXP1)
+KIND_PENNY_NO = "penny_no"
+KIND_MENTIONS_SHORT = "mentions_short"
+GROUP_CATEGORY = "category"
+GROUP_EARNINGS_SPLIT = "earnings_call_vs_other"
 MICRO_PER_UNIT = 100
 SIGNAL = "signal"
 MAKER_CHECK = "maker_check"
@@ -148,6 +152,80 @@ def is_excluded(candidate: Candidate, rules: dict[str, Any]) -> bool:
     return False
 
 
+def strategy_kind(strategy_id: str, rules: dict[str, Any]) -> str:
+    spec = rules["strategies"][strategy_id]
+    kind = spec.get("kind")
+    if kind:
+        return str(kind)
+    if "yes_mid_min" in spec or "yes_mid_max" in spec:
+        return KIND_MENTIONS_SHORT
+    if "yes_ask_min" in spec or "yes_ask_max" in spec:
+        return KIND_PENNY_NO
+    if strategy_id.startswith("exp5"):
+        return KIND_MENTIONS_SHORT
+    return KIND_PENNY_NO
+
+
+def strategy_order(rules: dict[str, Any]) -> tuple[str, ...]:
+    strategies = rules["strategies"]
+    explicit = rules.get("capture", {}).get("strategy_order")
+    if explicit:
+        ordered = [str(s) for s in explicit if str(s) in strategies]
+        ordered += sorted(s for s in strategies if s not in ordered)
+        return tuple(ordered)
+    mentions = sorted(s for s in strategies if strategy_kind(s, rules) == KIND_MENTIONS_SHORT)
+    rest = sorted(s for s in strategies if strategy_kind(s, rules) != KIND_MENTIONS_SHORT)
+    return tuple(mentions + rest)
+
+
+def close_hours_bounds(spec: dict[str, Any]) -> tuple[float, float | None]:
+    low = spec["min_hours_to_close"] if "min_hours_to_close" in spec else spec.get("close_hours_min", 0)
+    if "max_hours_to_close" in spec:
+        high = spec["max_hours_to_close"]
+    else:
+        high = spec.get("close_hours_max")
+    return float(low or 0), None if high is None else float(high)
+
+
+def within_close_window(strategy_id: str, candidate: Candidate, now_ts: float, rules: dict[str, Any]) -> bool:
+    low, high = close_hours_bounds(rules["strategies"][strategy_id])
+    hours = hours_to_close(candidate.close_time, now_ts)
+    if hours is None or hours < low:
+        return False
+    return high is None or hours <= high
+
+
+def is_mentions(candidate: Candidate, rules: dict[str, Any]) -> bool:
+    universe = rules["universe"]
+    target = universe["mentions_category"]
+    if candidate.category == target or target in candidate.series_categories:
+        return True
+    prefixes = tuple(p.upper() for p in universe["earnings_call_series_prefixes"])
+    ids = (candidate.ticker.upper(), candidate.event_ticker.upper(), candidate.series_ticker.upper())
+    if any(i.startswith(prefixes) for i in ids):
+        return True
+    markers = tuple(m.upper() for m in universe.get("mentions_ticker_markers", ["MENTION"]))
+    return any(marker in i for i in ids for marker in markers)
+
+
+def price_matches(strategy_id: str, candidate: Candidate, bid: int | None, ask: int | None, rules: dict[str, Any]) -> bool:
+    spec = rules["strategies"][strategy_id]
+    if strategy_kind(strategy_id, rules) == KIND_PENNY_NO:
+        return ask is not None and spec["yes_ask_min"] <= ask <= spec["yes_ask_max"]
+    if not is_mentions(candidate, rules):
+        return False
+    if spec.get("require_yes_bid", True) and bid is None:
+        return False
+    if spec.get("require_yes_ask", True) and ask is None:
+        return False
+    if bid is not None and ask is not None:
+        return 2 * spec["yes_mid_min"] <= bid + ask <= 2 * spec["yes_mid_max"]
+    quoted = ask if bid is None else bid
+    if quoted is None:
+        return False
+    return spec["yes_mid_min"] <= quoted <= spec["yes_mid_max"]
+
+
 def hours_to_close(close_time: str, now_ts: float) -> float | None:
     close_ts = parse_ts(close_time)
     if close_ts is None:
@@ -156,23 +234,13 @@ def hours_to_close(close_time: str, now_ts: float) -> float | None:
 
 
 def listing_matches(strategy_id: str, candidate: Candidate, now_ts: float, rules: dict[str, Any]) -> bool:
-    spec = rules["strategies"][strategy_id]
     if candidate.status != rules["universe"]["market_status"]:
         return False
     if is_excluded(candidate, rules):
         return False
-    hours = hours_to_close(candidate.close_time, now_ts)
-    if hours is None or not (spec["close_hours_min"] <= hours <= spec["close_hours_max"]):
+    if not within_close_window(strategy_id, candidate, now_ts, rules):
         return False
-    bid = candidate.listing_yes_bid
-    ask = candidate.listing_yes_ask
-    if strategy_id == EXP1:
-        return ask is not None and spec["yes_ask_min"] <= ask <= spec["yes_ask_max"]
-    if candidate.category != spec["category"]:
-        return False
-    if bid is None or ask is None:
-        return False
-    return 2 * spec["yes_mid_min"] <= bid + ask <= 2 * spec["yes_mid_max"]
+    return price_matches(strategy_id, candidate, candidate.listing_yes_bid, candidate.listing_yes_ask, rules)
 
 
 @dataclass(frozen=True)
@@ -213,21 +281,11 @@ def passive_no_bid(best_yes_ask: int | None, rules: dict[str, Any]) -> int | Non
 
 
 def book_matches(strategy_id: str, candidate: Candidate, quote: BookQuote, now_ts: float, rules: dict[str, Any]) -> bool:
-    spec = rules["strategies"][strategy_id]
     if is_excluded(candidate, rules):
         return False
-    hours = hours_to_close(candidate.close_time, now_ts)
-    if hours is None or not (spec["close_hours_min"] <= hours <= spec["close_hours_max"]):
+    if not within_close_window(strategy_id, candidate, now_ts, rules):
         return False
-    bid = quote.best_yes_bid
-    ask = quote.best_yes_ask
-    if strategy_id == EXP1:
-        return ask is not None and spec["yes_ask_min"] <= ask <= spec["yes_ask_max"]
-    if candidate.category != spec["category"]:
-        return False
-    if bid is None or ask is None:
-        return False
-    return 2 * spec["yes_mid_min"] <= bid + ask <= 2 * spec["yes_mid_max"]
+    return price_matches(strategy_id, candidate, quote.best_yes_bid, quote.best_yes_ask, rules)
 
 
 def build_signal(
@@ -245,7 +303,7 @@ def build_signal(
     ask = quote.best_yes_ask
     no_ask = None if bid is None else ONE_DOLLAR - bid
     spread = None if bid is None or ask is None else ask - bid
-    if strategy_id == EXP1:
+    if strategy_kind(strategy_id, rules) == KIND_PENNY_NO:
         taker_ok = bid is not None and bid >= execution["taker"]["exp1_requires_best_yes_bid_at_least"]
     else:
         taker_ok = bid is not None
@@ -326,28 +384,40 @@ def logged_keys(records: list[dict[str, Any]]) -> set[tuple[str, str]]:
     return {(r["strategy_id"], r["ticker"]) for r in records if r.get("record_type") == SIGNAL}
 
 
+def selection_group(strategy_id: str, candidate: Candidate, rules: dict[str, Any] | None) -> str:
+    if rules is None:
+        return candidate.category
+    mode = rules["strategies"].get(strategy_id, {}).get("selection_group", GROUP_CATEGORY)
+    if mode == GROUP_EARNINGS_SPLIT:
+        return "earnings_call" if is_earnings_call(candidate, rules) else "other_mentions"
+    return candidate.category
+
+
 def select_books(
     candidates_by_strategy: dict[str, list[Candidate]],
     logged: set[tuple[str, str]],
     cap: int,
+    order: tuple[str, ...] | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> list[str]:
+    strategy_ids = STRATEGY_ORDER if order is None else tuple(order)
     queues: dict[str, list[Candidate]] = {}
-    for strategy_id in STRATEGY_ORDER:
+    for strategy_id in strategy_ids:
         fresh = [c for c in candidates_by_strategy.get(strategy_id, []) if (strategy_id, c.ticker) not in logged]
-        by_category: dict[str, list[Candidate]] = {}
+        by_group: dict[str, list[Candidate]] = {}
         for c in fresh:
-            by_category.setdefault(c.category, []).append(c)
-        for group in by_category.values():
+            by_group.setdefault(selection_group(strategy_id, c, rules), []).append(c)
+        for group in by_group.values():
             group.sort(key=lambda c: (c.close_time, c.ticker))
         ordered: list[Candidate] = []
-        categories = sorted(by_category)
+        groups = sorted(by_group)
         depth = 0
         while True:
             added = False
-            for category in categories:
-                group = by_category[category]
-                if depth < len(group):
-                    ordered.append(group[depth])
+            for group in groups:
+                members = by_group[group]
+                if depth < len(members):
+                    ordered.append(members[depth])
                     added = True
             if not added:
                 break
@@ -355,10 +425,10 @@ def select_books(
         queues[strategy_id] = ordered
     chosen: list[str] = []
     seen: set[str] = set()
-    positions = {s: 0 for s in STRATEGY_ORDER}
+    positions = {s: 0 for s in strategy_ids}
     while len(chosen) < cap:
         progressed = False
-        for strategy_id in STRATEGY_ORDER:
+        for strategy_id in strategy_ids:
             queue = queues[strategy_id]
             while positions[strategy_id] < len(queue):
                 candidate = queue[positions[strategy_id]]

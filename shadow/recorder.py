@@ -16,15 +16,12 @@ if str(SHADOW_DIR) not in sys.path:
     sys.path.insert(0, str(SHADOW_DIR))
 
 from core import (
-    EXP1,
-    EXP5,
     LEDGER_PATH,
     MAKER_CHECK,
     MAKER_FILL,
     RULES_PATH,
     SETTLEMENT,
     SIGNAL,
-    STRATEGY_ORDER,
     Candidate,
     SeriesIndex,
     append_ledger,
@@ -32,6 +29,7 @@ from core import (
     book_quote,
     build_signal,
     candidate_from_market,
+    close_hours_bounds,
     iso_from_ts,
     ledger_hashes,
     listing_matches,
@@ -41,6 +39,7 @@ from core import (
     read_ledger,
     rules_sha256,
     select_books,
+    strategy_order,
 )
 from logger import JsonlLogger, utc_now_iso
 from models import OrderBook
@@ -55,6 +54,8 @@ FETCH_WORKERS = 10
 TRADE_PAGE_LIMIT = 1000
 TRADE_MAX_PAGES = 5
 LOG_PATH = SHADOW_DIR.parent / "logs" / "shadow_recorder.jsonl"
+UNBOUNDED_HORIZON_HOURS = 43800
+UNBOUNDED_WINDOWS = 40
 
 
 class PublicApi:
@@ -97,15 +98,27 @@ class PublicApi:
         raise RuntimeError("unreachable")
 
 
-def close_windows(now_ts: float, rules: dict[str, Any], count: int = LISTING_WINDOWS) -> list[tuple[int, int]]:
-    specs = rules["strategies"]
-    low = int(now_ts + min(s["close_hours_min"] for s in specs.values()) * 3600) - 1
-    high = int(now_ts + max(s["close_hours_max"] for s in specs.values()) * 3600) + 1
+def split_windows(low: int, high: int, count: int) -> list[tuple[int, int]]:
     edges = [low + (high - low) * i // count for i in range(count + 1)]
     return [(edges[i] + (1 if i else 0), edges[i + 1]) for i in range(count)]
 
 
-def fetch_window(api: PublicApi, lo: int, hi: int) -> list[dict[str, Any]]:
+def close_windows(now_ts: float, rules: dict[str, Any], count: int = LISTING_WINDOWS) -> list[tuple[int, int | None]]:
+    bounds = [close_hours_bounds(s) for s in rules["strategies"].values()]
+    low = int(now_ts + min(b[0] for b in bounds) * 3600) - 1
+    highs = [b[1] for b in bounds]
+    if all(h is not None for h in highs):
+        high = int(now_ts + max(highs) * 3600) + 1
+        return split_windows(low, high, count)
+    finite = [h for h in highs if h is not None]
+    horizon_hours = max([float(UNBOUNDED_HORIZON_HOURS)] + [float(h) for h in finite])
+    horizon = int(now_ts + horizon_hours * 3600) + 1
+    windows: list[tuple[int, int | None]] = list(split_windows(low, horizon, UNBOUNDED_WINDOWS))
+    windows.append((horizon + 1, None))
+    return windows
+
+
+def fetch_window(api: PublicApi, lo: int, hi: int | None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     cursor = ""
     while True:
@@ -114,8 +127,9 @@ def fetch_window(api: PublicApi, lo: int, hi: int) -> list[dict[str, Any]]:
             "status": "open",
             "mve_filter": "exclude",
             "min_close_ts": lo,
-            "max_close_ts": hi,
         }
+        if hi is not None:
+            params["max_close_ts"] = hi
         if cursor:
             params["cursor"] = cursor
         page = api.get("/markets", params)
@@ -129,7 +143,8 @@ def fetch_window(api: PublicApi, lo: int, hi: int) -> list[dict[str, Any]]:
 def fetch_live_listing(api: PublicApi, now_ts: float, rules: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     series = list(api.get("/series").get("series") or [])
     windows = close_windows(now_ts, rules)
-    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+    workers = min(FETCH_WORKERS, len(windows))
+    with ThreadPoolExecutor(workers) as pool:
         pages = list(pool.map(lambda w: fetch_window(api, w[0], w[1]), windows))
     markets: dict[str, dict[str, Any]] = {}
     for page in pages:
@@ -342,15 +357,16 @@ def run_capture(
     if now_ts is None:
         raise ValueError("capture timestamp missing")
     candidates = build_candidates(markets, series, event_meta)
+    order = strategy_order(rules)
     by_strategy: dict[str, list[Candidate]] = {}
-    for strategy_id in STRATEGY_ORDER:
+    for strategy_id in order:
         by_strategy[strategy_id] = [c for c in candidates if listing_matches(strategy_id, c, now_ts, rules)]
     logged = logged_keys(ledger)
     cap = int(rules["capture"]["max_orderbooks_per_capture"])
     selectable = by_strategy
     if snapshot_path is not None:
-        selectable = {s: [c for c in by_strategy[s] if c.ticker in books] for s in STRATEGY_ORDER}
-    targets = select_books(selectable, logged, cap)
+        selectable = {s: [c for c in by_strategy[s] if c.ticker in books] for s in order}
+    targets = select_books(selectable, logged, cap, order, rules)
     books_raw = book_lookup(targets)
     by_ticker = {c.ticker: c for c in candidates}
     new_signals: list[dict[str, Any]] = []
@@ -361,7 +377,7 @@ def run_capture(
             continue
         quote = book_quote(OrderBook.from_api(ticker, raw_book))
         candidate = by_ticker[ticker]
-        for strategy_id in STRATEGY_ORDER:
+        for strategy_id in order:
             if candidate not in by_strategy[strategy_id]:
                 continue
             if (strategy_id, ticker) in logged:
@@ -381,18 +397,18 @@ def run_capture(
         "rules_sha256": rules_hash,
         "rules_version": rules["version"],
         "listed_markets": len(markets),
-        "listing_candidates": {s: len(by_strategy[s]) for s in STRATEGY_ORDER},
+        "listing_candidates": {s: len(by_strategy[s]) for s in order},
         "listing_candidates_unlogged": {
-            s: sum(1 for c in by_strategy[s] if (s, c.ticker) not in logged_keys(ledger)) for s in STRATEGY_ORDER
+            s: sum(1 for c in by_strategy[s] if (s, c.ticker) not in logged_keys(ledger)) for s in order
         },
         "orderbooks_requested": len(targets),
         "orderbooks_received": len(books_raw),
         "rejected_by_book": rejected_by_book,
-        "new_signals": {s: sum(1 for r in new_signals if r["strategy_id"] == s) for s in STRATEGY_ORDER},
+        "new_signals": {s: sum(1 for r in new_signals if r["strategy_id"] == s) for s in order},
         "updates": update_stats,
         "ledger_records_appended": len(updates) + len(new_signals),
         "elapsed_seconds": round(time.time() - started, 2),
-        "new_signal_tickers": {s: [r["ticker"] for r in new_signals if r["strategy_id"] == s] for s in STRATEGY_ORDER},
+        "new_signal_tickers": {s: [r["ticker"] for r in new_signals if r["strategy_id"] == s] for s in order},
     }
     return summary
 
